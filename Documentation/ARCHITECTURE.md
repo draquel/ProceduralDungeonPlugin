@@ -502,6 +502,21 @@ material and no stone apron rings the mouth. For a tile-dressed dungeon `bStopAt
 at the entrance room's lid and a side tunnel at the room face (the mapper opens them), and `SideTunnelFloorLift` raises
 the tunnel floor to the room's walkable floor. History: `Archive/ENTRANCE_PLACEMENT_PLAN.md`.
 
+**Planned, then written by chunk** (G302). `StitchEntranceInFrame` is two calls in a row: `PlanEntranceInFrame` (the
+same arguments and an `FDungeonEntranceStitchPlan`) works the writes out, the passage plan and both passes or the cave
+opening, reading the generated surface only and writing nothing, so a plan made a tick before it is written writes what
+the stitch would have; `ApplyEntrancePlan(ChunkManager, Plan)` writes them in one operation (System, outside the history)
+and marks the segments' chunks dirty. Each chunk goes to the edit manager in one call
+(`UVoxelEditManager::ApplySetVoxelsInChunk`, no change record where nothing reads it, as the planned stamp's chunks,
+G291), the chunks in the order the writes first reach them and each chunk's writes in their order: a voxel lies in one
+chunk, so every voxel's last write is the same as one at a time, and a chunk's layer is made at its first write either
+way, so the edit layers, their maps' order and the edits file come out byte for byte the same (`Dungeon.Stitch.ChunkWrite`:
+a shaft, a cave opening and a sloped tunnel on a plane and a planet, over a stamp, a player's dig before it kept and a
+fill after it winning). `Dungeon.Stitch.ChunkWrite 0` writes the voxels through `ApplyEdit` one at a time in the passes'
+order, as before. On `VoxelDemo` a shaft's 4,700 to 5,250 voxels take 0.3 to 0.6 ms to write against 2.5 to 5.3 ms
+(median 3.0) for the whole stitch one voxel at a time; working them out (the surface's samples, the passes) is 1.2 to
+2.2 ms of it, which VoxelWorldPOI does in a step of its own (`POI_SYSTEM.md`, "Over several ticks").
+
 ### Dungeons in a frame
 
 Both entry points lay the dungeon out in a frame (an `FTransform`, frame space to world): `WorldOffset`, every cell,
@@ -605,7 +620,9 @@ On `VoxelDemo` (a tiled 20 x 20 x 3 dungeon, 400 uu cells, 75 uu voxels, a seal 
 is 210,000 to 290,000 writes and 75 to 130 ms on the game thread in the editor, the writes through the edit manager most
 of it (the carve 27 to 39 ms, the seal's planning and writes 38 to 73 ms). Planned (`PlanStampInFrame`), the same stamp is
 about 110 ms on a worker and 162,000 distinct voxels in 12 chunks, written over 4 ticks in 25 ms, the densest chunk
-10 to 11.5 ms (G280). Each chunk in one call to the edit manager (G291), the densest chunk (about 69,000 voxels) is 2.4 to 5.6 ms (median 2.7) against 11.7 to 15.5 voxel by voxel, and the stamp is written in 2 ticks; the longest tick, 4.9 to 7.3 ms, is now the budget's last chunk and the entrance stitch in the last tick (G302).
+10 to 11.5 ms (G280). Each chunk in one call to the edit manager (G291), the densest chunk (about 69,000 voxels) is 2.4 to 5.6 ms (median 2.7) against 11.7 to 15.5 voxel by voxel, and the stamp is written in 2 ticks; the longest tick, 4.9 to 7.3 ms, was the budget's last chunk and the entrance stitch in the last tick. The POI layer
+now stops a tick before a chunk predicted to pass the budget and writes the stitch planned ahead, chunk by chunk, with
+the last chunk (G302): the longest tick 3.4 to 6.2 ms (median 4.7) against 4.3 to 9.7 (median 5.7), in 3 to 7 ticks.
 
 ---
 
