@@ -467,7 +467,11 @@ the world's layout read beforehand on the game thread (`GetWorldLayout`: origin,
 configuration, so it runs on a worker. `ApplyPlannedChunks(EditManager, Plan, FirstChunk, NumChunks)` writes whole chunks
 in one operation (System, outside the history, the replication class the caller sets), each chunk in one call to the
 edit manager (`UVoxelEditManager::ApplySetVoxelsInChunk`, G291: its voxels by their place in the chunk, a lattice index
-less the chunk's first, with no change record, since nothing undoes or cancels a stamp), and `MarkPlannedChunksDirty`
+less the chunk's first, with no change record, since nothing undoes or cancels a stamp). With `voxel.Edit.ChunkSetWrite`
+2 (the default) the plan also makes each chunk's layer map on its worker (`FDungeonStampChunkWrites::Prepared`,
+`UVoxelEditManager::PrepareChunkSetVoxels`, G317), and the write moves it into the chunk's empty layer
+(`ApplyPreparedSetVoxelsInChunk`: the same edits in the same order; a chunk a player dug first is written as its voxels,
+so a written chunk's map is spent and the plan is taken non-const), and `MarkPlannedChunksDirty`
 marks the cells' chunks as the one-frame stamp does after its operation. Applying every chunk, in any order, leaves the
 one-frame stamp's edit layer (`Dungeon.Stamp.Planned`: both modes, a plane and a planet frame, the plan made on a worker
 and applied last chunk first; half the chunks applied leave exactly those chunks' voxels). VoxelWorldPOI plans on a
@@ -623,6 +627,9 @@ about 110 ms on a worker and 162,000 distinct voxels in 12 chunks, written over 
 10 to 11.5 ms (G280). Each chunk in one call to the edit manager (G291), the densest chunk (about 69,000 voxels) is 2.4 to 5.6 ms (median 2.7) against 11.7 to 15.5 voxel by voxel, and the stamp is written in 2 ticks; the longest tick, 4.9 to 7.3 ms, was the budget's last chunk and the entrance stitch in the last tick. The POI layer
 now stops a tick before a chunk predicted to pass the budget and writes the stitch planned ahead, chunk by chunk, with
 the last chunk (G302): the longest tick 3.4 to 6.2 ms (median 4.7) against 4.3 to 9.7 (median 5.7), in 3 to 7 ticks.
+With each chunk's map made on the planning worker and moved by the write (G317), the densest chunk is 0.00 to 0.04 ms
+against 2.4 to 3.6, the longest tick 1.6 to 3.7 ms (the stitch's plan its longest step), none over the budget, in 1 or 2
+ticks, done 2 to 64 ms after the plan arrives against 53 to 184; the plan takes 7 to 9 ms more on its worker.
 
 ---
 
