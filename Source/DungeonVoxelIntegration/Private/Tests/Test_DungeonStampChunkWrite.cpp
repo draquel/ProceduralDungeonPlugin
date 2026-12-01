@@ -3,13 +3,15 @@
 // A planned dungeon stamp writes a chunk a tick (G280); each voxel went through UVoxelEditManager::ApplyEdit, and
 // VoxelDemo's densest chunk was a tick of 10 to 14 ms. ApplyPlannedChunks now gives each chunk to
 // UVoxelEditManager::ApplySetVoxelsInChunk with no change record; voxel.Edit.ChunkSetWrite 0 puts the voxels through
-// ApplyEdit one at a time again.
+// ApplyEdit one at a time again. Since G317 the plan also makes each chunk's layer map on its worker (value 2, the
+// default) and the write moves it into an empty layer (UVoxelEditManager::ApplyPreparedSetVoxelsInChunk).
 //
 // - Dungeon.Stamp.ChunkWrite: on a plane, a small planet (the dungeon in a tangent frame) and a block world (cubic
-//   meshing), the same plan applied in two worlds, one on each path, as the POI bridge applies it (a chunk an operation,
+//   meshing), the same dungeon planned and applied in three worlds, one at each value of voxel.Edit.ChunkSetWrite (0, 1,
+//   and 2: the chunk with the dig then written as its voxels, the others moved), as the POI bridge applies it (a chunk an operation,
 //   Local, System, outside the history): the first half of the chunks before the world streams anything (chunks not
 //   loaded), the world settled, a player's replicated dig into a chunk of the second half, the rest, the dirty marks, the
-//   world settled again. Both worlds end with the same edits file (every chunk's edits in their order and the marked
+//   world settled again. All worlds end with the same edits file (every chunk's edits in their order and the marked
 //   voxels: the dig kept where the stamp met it, the Local rule), the same OnChunkEdited broadcasts during the stamp
 //   (chunk, source, bounds), the same chunk meshes of the stamp's chunks (a CRC of each), the same voxels taken; no undo
 //   step and the System source left on both.
@@ -73,7 +75,7 @@ namespace DungeonStampChunkWriteTest
 	}
 
 	/** The plan's chunks a to b written as the POI bridge writes them: a chunk an operation, Local, System. */
-	int32 ApplyRange(UVoxelEditManager* Edits, const FDungeonPlannedStamp& Plan, int32 First, int32 End)
+	int32 ApplyRange(UVoxelEditManager* Edits, FDungeonPlannedStamp& Plan, int32 First, int32 End)
 	{
 		const EEditSource PrevSource = Edits->GetEditSource();
 		const EVoxelEditReplication PrevReplication = Edits->GetEditReplication();
@@ -119,14 +121,15 @@ bool FDungeonStampChunkWriteTest::RunTest(const FString& Parameters)
 			: FVector(-1713.37, 942.61, -2611.29);
 		const EDungeonStampMode Mode = EDungeonStampMode::CarveOnly;
 
-		FDungeonPlannedStamp Plan;
-		FOutcome Outcomes[2];
-		bool bRan[2] = { false, false };
-		for (const int32 Path : { 0, 1 })
+		FOutcome Outcomes[3];
+		bool bRan[3] = { false, false, false };
+		int32 PlanVoxels[3] = { 0, 0, 0 };
+		int32 Prepared[3] = { 0, 0, 0 };
+		for (const int32 Path : { 0, 1, 2 })
 		{
 			VoxelTesting::FScopedCVar PathCVar(TEXT("voxel.Edit.ChunkSetWrite"), Path);
 			VoxelTesting::FTestChunkWorld W;
-			W.Create(Path == 0 ? TEXT("DungeonChunkWriteA") : TEXT("DungeonChunkWriteB"));
+			W.Create(Path == 0 ? TEXT("DungeonChunkWriteA") : (Path == 1 ? TEXT("DungeonChunkWriteB") : TEXT("DungeonChunkWriteC")));
 			if (bPlanet)
 			{
 				W.ConfigureSmallPlanet(Radius);
@@ -147,10 +150,14 @@ bool FDungeonStampChunkWriteTest::RunTest(const FString& Parameters)
 				W.Stop();
 				break;
 			}
-			if (Path == 0)
+			// The plan made at each value: at 2 it carries each chunk's prepared map (G317).
+			FDungeonPlannedStamp Plan;
+			TestTrue(What + TEXT(": the plan"), UDungeonVoxelStamper::PlanStampInFrame(Result, Layout, Offset, Mode, VoxelConfig, Frame, Plan)
+				&& Plan.bValid && Plan.Chunks.Num() > 2);
+			PlanVoxels[Path] = Plan.Voxels;
+			for (const FDungeonStampChunkWrites& Chunk : Plan.Chunks)
 			{
-				TestTrue(What + TEXT(": the plan"), UDungeonVoxelStamper::PlanStampInFrame(Result, Layout, Offset, Mode, VoxelConfig, Frame, Plan)
-					&& Plan.bValid && Plan.Chunks.Num() > 2);
+				Prepared[Path] += Chunk.Prepared.IsPrepared() ? 1 : 0;
 			}
 			if (!Plan.bValid || Plan.Chunks.Num() < 3)
 			{
@@ -226,25 +233,32 @@ bool FDungeonStampChunkWriteTest::RunTest(const FString& Parameters)
 		}
 
 		const FOutcome* A = &Outcomes[0];
-		const FOutcome* B = &Outcomes[1];
-		if (!TestTrue(What + TEXT(": both paths ran"), bRan[0] && bRan[1]))
+		if (!TestTrue(What + TEXT(": every path ran"), bRan[0] && bRan[1] && bRan[2]))
 		{
 			continue;
 		}
-		AddInfo(FString::Printf(TEXT("%s: %d chunks, %d voxels; %d taken; %d left as the dig made them; %d of the stamp's chunks meshed; %d broadcasts"),
-			*What, Plan.Chunks.Num(), Plan.Voxels, B->Taken, B->DugKept, B->Meshed, B->Broadcasts.Num()));
-		TestTrue(What + TEXT(": both worlds settle"), A->bSettled && B->bSettled);
-		TestTrue(What + TEXT(": the stamp is meshed (non-vacuous)"), B->Meshed > 0);
-		TestTrue(What + TEXT(": the edits file is written (non-vacuous)"), B->EditsFile.Num() > 10000);
-		TestTrue(What + TEXT(": the same edits file (the edits in their order, the dig's marked voxels kept)"), A->EditsFile == B->EditsFile);
-		TestTrue(What + TEXT(": the dig's voxels kept where the stamp met them (non-vacuous)"), B->DugKept > 0);
-		TestEqual(What + TEXT(": ... the same on both paths"), B->DugKept, A->DugKept);
-		TestEqual(What + TEXT(": the same voxels taken"), B->Taken, A->Taken);
-		TestEqual(What + TEXT(": the voxels taken are the plan's"), B->Taken, Plan.Voxels);
-		TestEqual(What + TEXT(": the same broadcasts"), FString::Join(B->Broadcasts, TEXT("\n")), FString::Join(A->Broadcasts, TEXT("\n")));
-		TestEqual(What + TEXT(": the same chunk meshes of the stamp's chunks"), B->MeshCrcs.OrderIndependentCompareEqual(A->MeshCrcs), true);
-		TestFalse(What + TEXT(": no undo step"), A->bUndo || B->bUndo);
-		TestEqual(What + TEXT(": the System source left set"), B->Source, EEditSource::System);
+		TestTrue(What + TEXT(": the plan the same at every value"), PlanVoxels[0] == PlanVoxels[1] && PlanVoxels[1] == PlanVoxels[2]);
+		TestEqual(What + TEXT(": no chunk prepared at 0 and 1"), Prepared[0] + Prepared[1], 0);
+		TestTrue(What + TEXT(": every chunk prepared at 2 (non-vacuous)"), Prepared[2] > 2);
+		for (const int32 Path : { 1, 2 })
+		{
+			const FOutcome* B = &Outcomes[Path];
+			const FString Against = FString::Printf(TEXT(" (%d against 0)"), Path);
+			AddInfo(FString::Printf(TEXT("%s%s: %d voxels; %d taken; %d left as the dig made them; %d of the stamp's chunks meshed; %d broadcasts"),
+				*What, *Against, PlanVoxels[Path], B->Taken, B->DugKept, B->Meshed, B->Broadcasts.Num()));
+			TestTrue(What + Against + TEXT(": both worlds settle"), A->bSettled && B->bSettled);
+			TestTrue(What + Against + TEXT(": the stamp is meshed (non-vacuous)"), B->Meshed > 0);
+			TestTrue(What + Against + TEXT(": the edits file is written (non-vacuous)"), B->EditsFile.Num() > 10000);
+			TestTrue(What + Against + TEXT(": the same edits file (the edits in their order, the dig's marked voxels kept)"), A->EditsFile == B->EditsFile);
+			TestTrue(What + Against + TEXT(": the dig's voxels kept where the stamp met them (non-vacuous)"), B->DugKept > 0);
+			TestEqual(What + Against + TEXT(": ... the same on both paths"), B->DugKept, A->DugKept);
+			TestEqual(What + Against + TEXT(": the same voxels taken"), B->Taken, A->Taken);
+			TestEqual(What + Against + TEXT(": the voxels taken are the plan's"), B->Taken, PlanVoxels[Path]);
+			TestEqual(What + Against + TEXT(": the same broadcasts"), FString::Join(B->Broadcasts, TEXT("\n")), FString::Join(A->Broadcasts, TEXT("\n")));
+			TestEqual(What + Against + TEXT(": the same chunk meshes of the stamp's chunks"), B->MeshCrcs.OrderIndependentCompareEqual(A->MeshCrcs), true);
+			TestFalse(What + Against + TEXT(": no undo step"), A->bUndo || B->bUndo);
+			TestEqual(What + Against + TEXT(": the System source left set"), B->Source, EEditSource::System);
+		}
 	}
 
 	Config->RemoveFromRoot();

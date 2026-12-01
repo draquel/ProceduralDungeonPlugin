@@ -596,6 +596,24 @@ bool UDungeonVoxelStamper::PlanStampInFrame(
 		OutPlan.DirtyChunks.Sort(ChunkOrder);
 	}
 
+	// Each chunk's layer map made here, on the worker (G317): the game thread's write then moves it into the chunk's empty
+	// layer instead of writing its memory (3 MB for a chunk of 68,468 voxels, 2.4 to 6.2 ms there).
+	if (UVoxelEditManager::ShouldPrepareChunkSets())
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStamp_PlanPrepare);
+		TArray<FVoxelChunkSetVoxel> Voxels;
+		for (FDungeonStampChunkWrites& Chunk : OutPlan.Chunks)
+		{
+			const FIntVector First = Chunk.ChunkCoord * Layout.ChunkSize;
+			Voxels.Reset(Chunk.Writes.Num());
+			for (const FDungeonStampWrite& Entry : Chunk.Writes)
+			{
+				Voxels.Add({ Entry.Index - First, FVoxelData::Unpack(Entry.PackedVoxel) });
+			}
+			UVoxelEditManager::PrepareChunkSetVoxels(Layout.ChunkSize, Voxels, Chunk.Prepared);
+		}
+	}
+
 	OutPlan.bValid = true;
 	OutPlan.PlanTimeMs = static_cast<float>((FPlatformTime::Seconds() - StartTime) * 1000.0);
 	UE_LOG(LogDungeonVoxelIntegration, Log, TEXT("PlanStamp: %d writes, %d voxels in %d chunks, %.1fms"),
@@ -603,7 +621,7 @@ bool UDungeonVoxelStamper::PlanStampInFrame(
 	return true;
 }
 
-int32 UDungeonVoxelStamper::ApplyPlannedChunks(UVoxelEditManager* EditManager, const FDungeonPlannedStamp& Plan, int32 FirstChunk, int32 NumChunks)
+int32 UDungeonVoxelStamper::ApplyPlannedChunks(UVoxelEditManager* EditManager, FDungeonPlannedStamp& Plan, int32 FirstChunk, int32 NumChunks)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStamp_ApplyChunks);
 	if (!EditManager || !Plan.bValid)
@@ -630,7 +648,14 @@ int32 UDungeonVoxelStamper::ApplyPlannedChunks(UVoxelEditManager* EditManager, c
 	int32 Count = 0;
 	for (int32 ChunkIndex = FirstChunk; ChunkIndex < End; ++ChunkIndex)
 	{
-		const FDungeonStampChunkWrites& Chunk = Plan.Chunks[ChunkIndex];
+		FDungeonStampChunkWrites& Chunk = Plan.Chunks[ChunkIndex];
+		// The chunk's map made on the planning worker (G317): moved into an empty layer, else written as its voxels.
+		if (Chunk.Prepared.IsPrepared() && Chunk.Prepared.ChunkSize == ChunkSize)
+		{
+			Count += EditManager->ApplyPreparedSetVoxelsInChunk(Chunk.ChunkCoord, Chunk.Prepared, /*bKeepChangeRecord=*/false);
+			continue;
+		}
+		Chunk.Prepared = FVoxelPreparedChunkSet();
 		const FIntVector First = Chunk.ChunkCoord * ChunkSize;
 		Voxels.Reset(Chunk.Writes.Num());
 		for (const FDungeonStampWrite& Entry : Chunk.Writes)

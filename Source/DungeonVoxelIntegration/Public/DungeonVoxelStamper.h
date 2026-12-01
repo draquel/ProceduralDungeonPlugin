@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "DungeonVoxelTypes.h"
 #include "DungeonVoxelLattice.h"
+#include "VoxelEditTypes.h"
 #include "DungeonVoxelStamper.generated.h"
 
 struct FDungeonResult;
@@ -60,6 +61,12 @@ struct FDungeonStampChunkWrites
 {
 	FIntVector ChunkCoord = FIntVector::ZeroValue;
 	TArray<FDungeonStampWrite> Writes;
+
+	/**
+	 * The chunk's layer map made from Writes on the planning worker (G317; voxel.Edit.ChunkSetWrite 2): ApplyPlannedChunks
+	 * moves it into the chunk's empty layer instead of building it on the game thread. Spent by the write.
+	 */
+	FVoxelPreparedChunkSet Prepared;
 };
 
 /**
@@ -150,7 +157,8 @@ public:
 	 * Work out a stamp without writing it (G280): the same passes as StampDungeonInFrame, each voxel kept once with the
 	 * value of its last write, grouped by the chunk the edit manager puts it in. Touches no voxel world and no UObject but
 	 * the configuration (read only), so it runs on a worker. Applying every chunk of the plan (ApplyPlannedChunks) leaves
-	 * the edit layer StampDungeonInFrame leaves, voxel for voxel.
+	 * the edit layer StampDungeonInFrame leaves, voxel for voxel. With voxel.Edit.ChunkSetWrite 2 (the default) each chunk's
+	 * layer map is made here too (FDungeonStampChunkWrites::Prepared, G317), so the game thread's write moves it.
 	 * @param Result      The generated dungeon data
 	 * @param Layout      The voxel world's layout (GetWorldLayout)
 	 * @param WorldOffset Offset applied to all grid coordinates (frame space)
@@ -173,14 +181,16 @@ public:
 	 * Write some of a planned stamp's chunks into the edit manager, game thread: one edit operation outside the undo
 	 * history with the System source (left set, as StampDungeonInFrame leaves it), whole chunks only, so its listeners
 	 * (the re-mesh, the collision cook, scatter) see each chunk's stamp complete. Each chunk goes to the edit manager in one
-	 * call (UVoxelEditManager::ApplySetVoxelsInChunk, G291) with no change record: the stamp is never undone or cancelled.
+	 * call (UVoxelEditManager::ApplySetVoxelsInChunk, G291) with no change record: the stamp is never undone or cancelled. A
+	 * chunk the plan prepared (G317) goes through UVoxelEditManager::ApplyPreparedSetVoxelsInChunk, which moves its map into
+	 * an empty layer, the same edits in the same order; its map is spent, so a chunk written again goes as its Writes.
 	 * @param EditManager The voxel world's edit manager
-	 * @param Plan        The plan (PlanStampInFrame)
+	 * @param Plan        The plan (PlanStampInFrame); the written chunks' prepared maps are spent
 	 * @param FirstChunk  The first chunk to write (an index into Plan.Chunks)
 	 * @param NumChunks   How many chunks to write
 	 * @return The voxels written
 	 */
-	static int32 ApplyPlannedChunks(class UVoxelEditManager* EditManager, const FDungeonPlannedStamp& Plan, int32 FirstChunk, int32 NumChunks);
+	static int32 ApplyPlannedChunks(class UVoxelEditManager* EditManager, FDungeonPlannedStamp& Plan, int32 FirstChunk, int32 NumChunks);
 
 	/**
 	 * Mark the chunks of the cells' centres dirty, as StampDungeonInFrame does after its operation: call once every chunk of
