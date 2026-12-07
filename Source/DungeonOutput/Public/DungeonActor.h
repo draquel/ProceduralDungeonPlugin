@@ -80,9 +80,61 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Dungeon", meta = (EditCondition = "bUseEntranceOverride"))
 	FDungeonEntranceSpec EntranceOverride;
 
-	/** Generate the dungeon and create tile geometry. */
+	/** Generate the dungeon and create tile geometry, all in this call (BeginBuild, then FinishBuild). */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Dungeon|Actor")
 	void GenerateDungeon();
+
+	/**
+	 * Start a build whose tile components are made over several calls: the previous build cleared, the dungeon generated
+	 * and mapped (BuildDungeon), its instances resolved into render batches (their meshes loaded and held), and no
+	 * component made yet. Make them with BuildNextBatches (a few a call) or FinishBuild (the rest at once). The batches
+	 * whose instances a pawn walks on (floors, stairs) come first. Until the last batch is made the build is pending:
+	 * HasDungeon() is false, the tile map is in hand (GetTileMap) and SetTileInstanceHidden applies to batches not made
+	 * yet as they are made. GenerateDungeon is this and FinishBuild in one call: the same components, the same instances.
+	 * @return False (with a log) when the configuration or the tileset is missing or has no valid mesh; nothing is pending then.
+	 */
+	bool BeginBuild();
+
+	/**
+	 * Make the pending build's next batches (an instanced component each: made, filled and registered) until
+	 * DeadlineSeconds (FPlatformTime::Seconds) has passed, at least one a call. The call that makes the last batch ends
+	 * the build (HasDungeon, the interior post-process, the interactables when bSpawnInteractables).
+	 * @param DeadlineSeconds When to stop making batches; one is always made
+	 * @return True while batches are left (call again), false when the build ended or none was pending
+	 */
+	bool BuildNextBatches(double DeadlineSeconds);
+
+	/** Make every batch the pending build has left and end it (no-op when none is pending). */
+	void FinishBuild();
+
+	/** @return True between BeginBuild and the call that makes its last batch. */
+	bool IsBuildPending() const { return bBuildPending; }
+
+	/** @return The render batches of the current build (or the last one); one instanced component each once made. */
+	int32 GetBuildBatchCount() const { return BuildBatches.Num(); }
+
+	/**
+	 * @param BatchIndex A batch of the current build, in the order its components are made
+	 * @return True when a pawn walks on its instances (a floor or a stair): these batches are made before the others
+	 */
+	bool IsBuildBatchWalkable(int32 BatchIndex) const { return BuildBatches.IsValidIndex(BatchIndex) && BuildBatches[BatchIndex].bWalkable; }
+
+	/** @return How many of the current build's batches have their component. */
+	int32 GetBuiltBatchCount() const { return NextBuildBatch; }
+
+	/** @return The milliseconds BeginBuild took (the generation, the mapping and the batches resolved). */
+	double GetBuildBeginMs() const { return BuildBeginMs; }
+
+	/** @return The longest single batch of the current build so far, in milliseconds (made, filled and registered). */
+	double GetLongestBatchMs() const { return LongestBatchMs; }
+
+	/**
+	 * A digest of the built tiles: per component, ordered by its mesh and material, every instance's world transform in
+	 * the order it was added (location to a hundredth of a unit, rotation and scale to 1e-4), CRC32. Two builds of the
+	 * same dungeon have the same digest whatever path made their components. 0 with no component.
+	 * @return The digest
+	 */
+	uint32 ComputeTileDigest() const;
 
 	/** Destroy all tile geometry. */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Dungeon|Actor")
@@ -251,6 +303,33 @@ private:
 	/** Live tile HISMs, keyed by render batch (mesh+material identity), one per unique batch. */
 	UPROPERTY(Transient)
 	TMap<FName, TObjectPtr<UHierarchicalInstancedStaticMeshComponent>> TileComponents;
+
+	/** One render batch of a build: its mesh and material and its instances (the tile map's space), made into a component. */
+	struct FBuildBatch
+	{
+		FName Key;
+		UStaticMesh* Mesh = nullptr;              // held by BuildBatchAssets while the build is pending
+		UMaterialInterface* Material = nullptr;   // null = the mesh's own
+		TArray<FTransform> Instances;
+		bool bWalkable = false;                   // holds a floor or a stair: made first
+	};
+
+	/** The current build's batches in the order they are made; NextBuildBatch is the next to make. */
+	TArray<FBuildBatch> BuildBatches;
+	int32 NextBuildBatch = 0;
+	bool bBuildPending = false;
+	double BuildBeginMs = 0.0;
+	double LongestBatchMs = 0.0;
+
+	/** The meshes and materials of the pending batches, held from BeginBuild until the build ends (they load by soft path). */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UObject>> BuildBatchAssets;
+
+	/** Make one batch's component: made, filled in its own space and registered. */
+	void MakeBatchComponent(FBuildBatch& Batch);
+
+	/** The last batch made: the build's end (HasDungeon, the interior post-process, the log, the interactables). */
+	void EndBuild();
 
 	/** Where a (tile type, instance index) landed in the render batches (one entry per module element). */
 	struct FTileInstanceRef
