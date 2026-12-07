@@ -394,9 +394,23 @@ History: `Archive/ENVIRONMENT_POLISH_PLAN.md`.
 The actor that owns and displays a dungeon (`DungeonActor.h`): `DungeonConfig`, `TileSet`, `Seed`,
 `bOpenEntranceOpening` (leave the entrance's lid, floor or face wall unbuilt), `bUseEntranceOverride` /
 `EntranceOverride`, `bMapInActorFrame`; `GenerateDungeon()`, `ClearDungeon()`, `RandomizeSeed()` (all callable in the
-editor), `GetDungeonResult()`, `GetTileMap()`, `GetEntranceWorldPosition()`, `HasDungeon()`, `GetTotalInstanceCount()`,
+editor), `BeginBuild()`, `BuildNextBatches()`, `FinishBuild()`, `IsBuildPending()`, `ComputeTileDigest()`, `GetDungeonResult()`, `GetTileMap()`, `GetEntranceWorldPosition()`, `HasDungeon()`, `GetTotalInstanceCount()`,
 `GetCoverageReport()`. It generates nothing on its own at `BeginPlay`; a level script, a game system or the editor calls
 `GenerateDungeon`.
+
+**A build over several calls** (G280). `GenerateDungeon` is `BeginBuild` and `FinishBuild` in one call. `BeginBuild`
+clears the last build, generates and maps the dungeon (`BuildDungeon`) and resolves its instances into render batches
+(their meshes and materials loaded and held by the actor until the build ends), and makes no component;
+`BuildNextBatches(Deadline)` then makes the batches' instanced components (each made, filled and registered) until the
+deadline (`FPlatformTime::Seconds`) has passed, at least one a call; `FinishBuild` makes the rest. The batches a pawn
+walks on (room and hallway floors, stairs: any batch with such an instance) come first, the others after them in the
+order the one-call build made them. Until the last batch the build is pending (`IsBuildPending`): `HasDungeon()` is
+false, the tile map is in hand, and `SetTileInstanceHidden` on an instance whose batch is not made yet changes the
+instance it will be made with. `ClearDungeon`, the actor's destruction or another `BeginBuild` drops a pending build with
+the components it made. The interior post-process and the interactables come with the last batch. Both paths make the
+same components with the same instances: `ComputeTileDigest` (per component by its mesh and material, every instance's
+world transform) is the same (`Dungeon.TileActor.SteppedBuild`). VoxelWorldPOI builds its tile actors this way, a step a
+tick (`POI_SYSTEM.md` §8, "The tile actor").
 
 `ADungeonActor::BuildDungeon` is the one generate-and-map entry point: the actor and every consumer that must agree with
 its layout (VoxelWorldPOI's interactables) call it with the same inputs, so no second caller drifts.
@@ -613,7 +627,11 @@ KB; a dungeon is well under 1 MB.
 ### Tile output
 
 One HISM per (mesh, material) batch across the whole map, never a component or actor per tile; the demo's tiled dungeon
-is about 1,200 tiles in a few dozen batches. Interactables are counted in the tens (doors, capped torches).
+is about 1,200 tiles in a few dozen batches. Measured on `VoxelDemo` in the editor (G280, 2026-12-07): a tiled dungeon of
+1,219 to 1,677 instances in 18 batches built in one call in 17 to 29 ms, of which the generation and the mapping 2 to 4.5
+ms and the batches' `AddInstances` 0.3 to 3.3 ms each; built over several calls within a 4 ms budget, the longest call
+4.9 to 7.4 ms (its first step, 2.7 to 6.2 ms, or the largest batch), 9 to 12 calls (`POI_SYSTEM.md` §8 has the A/B). The first build in an editor session also loads the tile set's modules and meshes
+synchronously in the mapping and the batches' resolve (about 65 ms; G359). Interactables are counted in the tens (doors, capped torches).
 
 ### Voxel stamping
 
