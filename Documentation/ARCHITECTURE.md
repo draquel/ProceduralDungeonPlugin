@@ -349,6 +349,19 @@ transforms per tile type, each tagged with its piece, plus `Openings` (door and 
 and `Props` (containers and traps). Floors' walkable top is `FDungeonTileMapper::TileThickness` (0.2 of the cell) above
 the cell's bottom plane; the voxel carve and every floor module respect it.
 
+**What a build loads** (G359). The tile set's meshes and modules are soft references: the mapper loads every piece's
+module or mesh (`LoadSynchronous`, for a module's scale and a mesh's bounds) and `ADungeonActor::BeginBuild` the modules'
+element meshes and material overrides as it resolves its batches, on the game thread, which at a session's first build
+of a tile set is the long part. `UDungeonTileSet::GetBuildAssets(OutAssets)` names what that build would load, by the
+same rules: every placeable piece (a weight above 0) of every slot, variant and room-type override as its module or its
+mesh, and for a module in memory its elements' meshes and material overrides (a module with no element mesh, and the
+staircase's slot, name the slot's mesh, which the mapper fits instead). A module not yet in memory names only itself and
+the call returns false: a caller loads the names, asks again, and has the whole list in at most two rounds after the
+tile set. With the list in memory a build loads nothing (`Dungeon.TileSet.BuildAssets`). The door leaf and wall light
+meshes are the interactables', not a tile's. `GenerateDungeon` and `BeginBuild` called with nothing loaded ahead still
+load what they need themselves. VoxelWorldPOI loads the list in the background from a tiled dungeon POI's stream-in and
+its tile actor's build waits for it (`POI_SYSTEM.md` §8, "The tile set loaded ahead").
+
 ### Tile modules
 
 A `UDungeonTileModule` (`DungeonTileModule.h`) is a list of `FDungeonModuleElement`s (mesh, transform relative to the
