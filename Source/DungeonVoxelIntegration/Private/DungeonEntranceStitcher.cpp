@@ -10,6 +10,18 @@
 #include "VoxelChunkManager.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelWorldConfiguration.h"
+#include "VoxelCoordinates.h"
+#include "HAL/IConsoleManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
+// The entrance stitch's writes (G302).
+static TAutoConsoleVariable<int32> CVarDungeonStitchChunkWrite(
+	TEXT("Dungeon.Stitch.ChunkWrite"), 1,
+	TEXT("A/B (G302): 1, the default, writes a dungeon entrance's voxels chunk by chunk, each chunk in one call to the edit ")
+	TEXT("manager (ApplySetVoxelsInChunk), the chunks in the order the stitch first reaches them; 0 writes them one at a time ")
+	TEXT("through ApplyEdit in the stitch's order, as before. The same voxels, edit layers and edits file either way. Read at ")
+	TEXT("each stitch."),
+	ECVF_Default);
 
 namespace
 {
@@ -111,7 +123,7 @@ void UDungeonEntranceStitcher::CollectColumnInterior(
 }
 
 int32 UDungeonEntranceStitcher::PlaceColumnJacket(
-	UVoxelEditManager* EditManager,
+	TFunctionRef<void(const FIntVector& Index, const FVoxelData& Voxel)> Write,
 	const FDungeonVoxelLattice& Lattice,
 	const FDungeonPassageSegment& Segment,
 	const TSet<FIntVector>& Interior,
@@ -193,10 +205,8 @@ int32 UDungeonEntranceStitcher::PlaceColumnJacket(
 				return;
 			}
 
-			if (EditManager->ApplyEdit(Lattice.EditPosition(Index), WallVoxel, EEditMode::Set))
-			{
-				++Written;
-			}
+			Write(Index, WallVoxel);
+			++Written;
 		});
 	return Written;
 }
@@ -206,13 +216,12 @@ int32 UDungeonEntranceStitcher::PlaceColumnJacket(
 // ============================================================================
 
 int32 UDungeonEntranceStitcher::CarveCaveOpening(
-	UVoxelEditManager* EditManager,
-	UVoxelChunkManager* ChunkManager,
+	TFunctionRef<void(const FIntVector& Index, const FVoxelData& Voxel)> Write,
+	const FDungeonVoxelLattice& Lattice,
 	const FDungeonPassageSegment& Segment,
 	float SurfaceZ,
 	float VoxelSize,
-	UDungeonVoxelConfig* Config,
-	const FTransform& Frame)
+	const UDungeonVoxelConfig* Config)
 {
 	const FVector& EntranceCenter = Segment.Center;
 	const float EntranceZ = Segment.BottomZ;
@@ -226,14 +235,6 @@ int32 UDungeonEntranceStitcher::CarveCaveOpening(
 	// Carve a column with noise-displaced radius per Z-level; 2-voxel shell (see JacketVoxels).
 	const float WallThickness = JacketVoxels * VoxelSize;
 	const float TotalHeight = CarveTopZ - EntranceZ;
-
-	const UVoxelWorldConfiguration* VoxelConfig = ChunkManager->GetConfiguration();
-	if (!VoxelConfig)
-	{
-		return 0;
-	}
-	FDungeonVoxelLattice Lattice(VoxelConfig->WorldOrigin, VoxelSize);
-	Lattice.SetFrame(Frame);
 
 	// Widest the displaced column can ever get, so one lattice range covers every Z slice.
 	const float MaxOuterRadius = BaseRadius * 1.3f + WallThickness + VoxelSize * 1.5f;
@@ -258,23 +259,18 @@ int32 UDungeonEntranceStitcher::CarveCaveOpening(
 			const float CenterX = EntranceCenter.X + NoiseX;
 			const float CenterY = EntranceCenter.Y + NoiseY;
 
-			const FVector EditPos = Lattice.EditPosition(Index); // what resolves to it in ApplyEdit
 			const float DistXY = FMath::Sqrt(
 				FMath::Square(FramePos.X - CenterX) + FMath::Square(FramePos.Y - CenterY));
 
 			if (DistXY < Radius)
 			{
-				if (EditManager->ApplyEdit(EditPos, AirVoxel, EEditMode::Set))
-				{
-					++VoxelsModified;
-				}
+				Write(Index, AirVoxel);
+				++VoxelsModified;
 			}
 			else if (DistXY < OuterRadius && FramePos.Z < SurfaceZ) // no wall collar above ground
 			{
-				if (EditManager->ApplyEdit(EditPos, WallVoxel, EEditMode::Set))
-				{
-					++VoxelsModified;
-				}
+				Write(Index, WallVoxel);
+				++VoxelsModified;
 			}
 		});
 
@@ -295,29 +291,56 @@ int32 UDungeonEntranceStitcher::StitchEntranceInFrame(
 	float SideTunnelFloorLift,
 	const FTransform& Frame)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_StitchEntrance);
+	FDungeonEntranceStitchPlan Plan;
+	if (!PlanEntranceInFrame(Result, ChunkManager, WorldOffset, Style, Config, bStopAtEntranceCellTop, SideTunnelFloorLift, Frame, Plan))
+	{
+		return -1;
+	}
+	return ApplyEntrancePlan(ChunkManager, Plan);
+}
+
+bool UDungeonEntranceStitcher::PlanEntranceInFrame(
+	const FDungeonResult& Result,
+	UVoxelChunkManager* ChunkManager,
+	const FVector& WorldOffset,
+	EDungeonEntranceStyle Style,
+	UDungeonVoxelConfig* Config,
+	bool bStopAtEntranceCellTop,
+	float SideTunnelFloorLift,
+	const FTransform& Frame,
+	FDungeonEntranceStitchPlan& OutPlan) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_Plan);
+	OutPlan = FDungeonEntranceStitchPlan();
 	if (!ChunkManager)
 	{
 		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: ChunkManager is null"));
-		return -1;
+		return false;
 	}
 
 	if (!Config)
 	{
 		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: Config is null"));
-		return -1;
+		return false;
 	}
 
 	if (Result.EntranceRoomIndex < 0)
 	{
 		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: No entrance defined in dungeon result"));
-		return -1;
+		return false;
 	}
 
 	const UVoxelWorldConfiguration* VoxelConfig = ChunkManager->GetConfiguration();
 	if (!VoxelConfig)
 	{
 		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: VoxelWorldConfiguration is null"));
-		return -1;
+		return false;
+	}
+	if (!ChunkManager->GetEditManager())
+	{
+		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: EditManager is null"));
+		return false;
 	}
 
 	const float VoxelSize = VoxelConfig->VoxelSize;
@@ -338,7 +361,7 @@ int32 UDungeonEntranceStitcher::StitchEntranceInFrame(
 	if (!Plan.IsValid())
 	{
 		UE_LOG(LogDungeonVoxelIntegration, Error, TEXT("StitchEntrance: refused — %s"), *Plan.Error);
-		return -1;
+		return false;
 	}
 	if (!Plan.Note.IsEmpty())
 	{
@@ -354,59 +377,152 @@ int32 UDungeonEntranceStitcher::StitchEntranceInFrame(
 	static const TCHAR* OpNames[] = { TEXT("Entrance Shaft"), TEXT("Entrance Sloped Tunnel"), TEXT("Entrance Cave Opening"), TEXT("Entrance Trapdoor") };
 	const int32 StyleIdx = FMath::Clamp(static_cast<int32>(Style), 0, 3);
 
-	UVoxelEditManager* EditManager = ChunkManager->GetEditManager();
-	// Outside the undo history, as the dungeon stamp (world modes review G68).
-	EditManager->BeginEditOperation(OpNames[StyleIdx], /*bAddToUndoHistory=*/false);
-	EditManager->SetEditSource(EEditSource::System);
+	OutPlan.Lattice = Lattice;
+	OutPlan.Layout.WorldOrigin = VoxelConfig->WorldOrigin;
+	OutPlan.Layout.VoxelSize = VoxelSize;
+	OutPlan.Layout.ChunkSize = VoxelConfig->ChunkSize;
+	OutPlan.OperationName = OpNames[StyleIdx];
+	OutPlan.Segments = Plan.Segments.Num();
 
-	int32 VoxelsModified = 0;
+	// Every write in the passes' order (what ApplyEdit was given one at a time before G302).
+	TArray<FDungeonStampWrite>& Writes = OutPlan.Writes;
+	auto Write = [&Writes](const FIntVector& Index, const FVoxelData& Voxel)
+	{
+		FDungeonStampWrite& Entry = Writes.AddDefaulted_GetRef();
+		Entry.Index = Index;
+		Entry.PackedVoxel = Voxel.Pack();
+	};
+
 	if (Style == EDungeonEntranceStyle::CaveOpening && Plan.Segments.Num() > 0)
 	{
-		VoxelsModified = CarveCaveOpening(EditManager, ChunkManager, Plan.Segments[0], Plan.SurfaceZ, VoxelSize, Config, Lattice.Frame);
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_CaveOpening);
+		CarveCaveOpening(Write, Lattice, Plan.Segments[0], Plan.SurfaceZ, VoxelSize, Config);
 	}
 	else
 	{
 		// Pass 1: the union of every column's interior, then air.
 		TSet<FIntVector> Interior;
-		for (const FDungeonPassageSegment& Seg : Plan.Segments)
 		{
-			CollectColumnInterior(Lattice, Seg, Interior);
-		}
-		const FVoxelData AirVoxel = FVoxelData::Air();
-		for (const FIntVector& Index : Interior)
-		{
-			if (EditManager->ApplyEdit(Lattice.EditPosition(Index), AirVoxel, EEditMode::Set))
+			TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_Interior);
+			for (const FDungeonPassageSegment& Seg : Plan.Segments)
 			{
-				++VoxelsModified;
+				CollectColumnInterior(Lattice, Seg, Interior);
+			}
+			const FVoxelData AirVoxel = FVoxelData::Air();
+			Writes.Reserve(Interior.Num() * 2);
+			for (const FIntVector& Index : Interior)
+			{
+				Write(Index, AirVoxel);
 			}
 		}
 
 		// Pass 2: shells, never over an interior sample, an open dungeon cell, or the natural
 		// surface skin. The local surface is sampled once per lattice column across all segments.
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_Shells);
 		TMap<FIntPoint, float> SurfaceCache;
 		for (const FDungeonPassageSegment& Seg : Plan.Segments)
 		{
-			VoxelsModified += PlaceColumnJacket(EditManager, Lattice, Seg, Interior, Result, WorldOffset,
+			PlaceColumnJacket(Write, Lattice, Seg, Interior, Result, WorldOffset,
 				VoxelSize, SampleSurface, SurfaceCache, Config->WallMaterialID, Config->DungeonBiomeID);
 		}
 	}
 
-	EditManager->EndEditOperation();
+	// By chunk: the chunk the edit manager resolves each write's edit position to (ApplyEdit's own conversion), the chunks
+	// in the order the writes first reach them and in each its writes in their order. A voxel is in one chunk only, so a
+	// chunk's writes keep their order among themselves and every voxel's last write is the same as one at a time; a layer
+	// is made at its chunk's first write either way, so the layers' map (the edits file's order) is the same too.
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_ByChunk);
+		TMap<FIntVector, int32> ChunkSlot;
+		for (const FDungeonStampWrite& Entry : Writes)
+		{
+			const FIntVector Chunk = FVoxelCoordinates::WorldToChunk(
+				Lattice.EditPosition(Entry.Index) - OutPlan.Layout.WorldOrigin, OutPlan.Layout.ChunkSize, OutPlan.Layout.VoxelSize);
+			int32* Slot = ChunkSlot.Find(Chunk);
+			if (!Slot)
+			{
+				Slot = &ChunkSlot.Add(Chunk, OutPlan.Chunks.Num());
+				OutPlan.Chunks.AddDefaulted_GetRef().ChunkCoord = Chunk;
+			}
+			OutPlan.Chunks[*Slot].Writes.Add(Entry);
+		}
+	}
 
-	// Mark affected chunks dirty: every segment, every chunk-height slice of it.
+	// The chunks marked dirty after the operation: every segment, every chunk-height slice of it.
 	const float ChunkStride = VoxelSize * 32.0f;
 	for (const FDungeonPassageSegment& Seg : Plan.Segments)
 	{
 		for (float Z = Seg.BottomZ; Z < Seg.TopZ + ChunkStride; Z += ChunkStride)
 		{
-			ChunkManager->MarkChunkDirty(
+			OutPlan.DirtyChunks.Add(
 				ChunkManager->WorldToChunkCoord(Lattice.ToWorld(FVector(Seg.Center.X, Seg.Center.Y, FMath::Min(Z, Seg.TopZ)))));
 		}
 	}
 
+	OutPlan.bValid = true;
+	return true;
+}
+
+int32 UDungeonEntranceStitcher::ApplyEntrancePlan(UVoxelChunkManager* ChunkManager, const FDungeonEntranceStitchPlan& Plan)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_Apply);
+	UVoxelEditManager* EditManager = ChunkManager ? ChunkManager->GetEditManager() : nullptr;
+	if (!Plan.bValid || !EditManager)
+	{
+		return -1;
+	}
+
+	// Outside the undo history, as the dungeon stamp (world modes review G68).
+	EditManager->BeginEditOperation(Plan.OperationName, /*bAddToUndoHistory=*/false);
+	EditManager->SetEditSource(EEditSource::System);
+
+	int32 VoxelsModified = 0;
+	if (CVarDungeonStitchChunkWrite.GetValueOnGameThread() != 0)
+	{
+		// Each chunk in one call (G302, as the planned stamp's chunks, G291): the voxels by their place in the chunk (a
+		// lattice index less the chunk's first). No change record where nothing reads it: the operation is outside the
+		// history, and the edit manager keeps the record of one that is not Local (its replicated change is sent from it).
+		const int32 ChunkSize = Plan.Layout.ChunkSize;
+		TArray<FVoxelChunkSetVoxel> Voxels;
+		for (const FDungeonStampChunkWrites& Chunk : Plan.Chunks)
+		{
+			const FIntVector First = Chunk.ChunkCoord * ChunkSize;
+			Voxels.Reset(Chunk.Writes.Num());
+			for (const FDungeonStampWrite& Entry : Chunk.Writes)
+			{
+				FVoxelChunkSetVoxel& Voxel = Voxels.AddDefaulted_GetRef();
+				Voxel.LocalPosition = Entry.Index - First;
+				Voxel.Voxel = FVoxelData::Unpack(Entry.PackedVoxel);
+			}
+			VoxelsModified += EditManager->ApplySetVoxelsInChunk(Chunk.ChunkCoord, Voxels, /*bKeepChangeRecord=*/false);
+		}
+	}
+	else
+	{
+		// One at a time in the passes' order, as before G302.
+		for (const FDungeonStampWrite& Entry : Plan.Writes)
+		{
+			if (EditManager->ApplyEdit(Plan.Lattice.EditPosition(Entry.Index), FVoxelData::Unpack(Entry.PackedVoxel), EEditMode::Set))
+			{
+				++VoxelsModified;
+			}
+		}
+	}
+
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonStitch_EndOperation);
+		EditManager->EndEditOperation();
+	}
+
+	// Mark affected chunks dirty: every segment, every chunk-height slice of it.
+	for (const FIntVector& ChunkCoord : Plan.DirtyChunks)
+	{
+		ChunkManager->MarkChunkDirty(ChunkCoord);
+	}
+
 	UE_LOG(LogDungeonVoxelIntegration, Log,
 		TEXT("StitchEntrance: %s carved %d segment(s), %d voxels modified"),
-		OpNames[StyleIdx], Plan.Segments.Num(), VoxelsModified);
+		*Plan.OperationName, Plan.Segments, VoxelsModified);
 
 	return VoxelsModified;
 }

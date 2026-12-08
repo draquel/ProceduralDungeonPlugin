@@ -349,6 +349,19 @@ transforms per tile type, each tagged with its piece, plus `Openings` (door and 
 and `Props` (containers and traps). Floors' walkable top is `FDungeonTileMapper::TileThickness` (0.2 of the cell) above
 the cell's bottom plane; the voxel carve and every floor module respect it.
 
+**What a build loads** (G359). The tile set's meshes and modules are soft references: the mapper loads every piece's
+module or mesh (`LoadSynchronous`, for a module's scale and a mesh's bounds) and `ADungeonActor::BeginBuild` the modules'
+element meshes and material overrides as it resolves its batches, on the game thread, which at a session's first build
+of a tile set is the long part. `UDungeonTileSet::GetBuildAssets(OutAssets)` names what that build would load, by the
+same rules: every placeable piece (a weight above 0) of every slot, variant and room-type override as its module or its
+mesh, and for a module in memory its elements' meshes and material overrides (a module with no element mesh, and the
+staircase's slot, name the slot's mesh, which the mapper fits instead). A module not yet in memory names only itself and
+the call returns false: a caller loads the names, asks again, and has the whole list in at most two rounds after the
+tile set. With the list in memory a build loads nothing (`Dungeon.TileSet.BuildAssets`). The door leaf and wall light
+meshes are the interactables', not a tile's. `GenerateDungeon` and `BeginBuild` called with nothing loaded ahead still
+load what they need themselves. VoxelWorldPOI loads the list in the background from a tiled dungeon POI's stream-in and
+its tile actor's build waits for it (`POI_SYSTEM.md` §8, "The tile set loaded ahead").
+
 ### Tile modules
 
 A `UDungeonTileModule` (`DungeonTileModule.h`) is a list of `FDungeonModuleElement`s (mesh, transform relative to the
@@ -394,9 +407,23 @@ History: `Archive/ENVIRONMENT_POLISH_PLAN.md`.
 The actor that owns and displays a dungeon (`DungeonActor.h`): `DungeonConfig`, `TileSet`, `Seed`,
 `bOpenEntranceOpening` (leave the entrance's lid, floor or face wall unbuilt), `bUseEntranceOverride` /
 `EntranceOverride`, `bMapInActorFrame`; `GenerateDungeon()`, `ClearDungeon()`, `RandomizeSeed()` (all callable in the
-editor), `GetDungeonResult()`, `GetTileMap()`, `GetEntranceWorldPosition()`, `HasDungeon()`, `GetTotalInstanceCount()`,
+editor), `BeginBuild()`, `BuildNextBatches()`, `FinishBuild()`, `IsBuildPending()`, `ComputeTileDigest()`, `GetDungeonResult()`, `GetTileMap()`, `GetEntranceWorldPosition()`, `HasDungeon()`, `GetTotalInstanceCount()`,
 `GetCoverageReport()`. It generates nothing on its own at `BeginPlay`; a level script, a game system or the editor calls
 `GenerateDungeon`.
+
+**A build over several calls** (G280). `GenerateDungeon` is `BeginBuild` and `FinishBuild` in one call. `BeginBuild`
+clears the last build, generates and maps the dungeon (`BuildDungeon`) and resolves its instances into render batches
+(their meshes and materials loaded and held by the actor until the build ends), and makes no component;
+`BuildNextBatches(Deadline)` then makes the batches' instanced components (each made, filled and registered) until the
+deadline (`FPlatformTime::Seconds`) has passed, at least one a call; `FinishBuild` makes the rest. The batches a pawn
+walks on (room and hallway floors, stairs: any batch with such an instance) come first, the others after them in the
+order the one-call build made them. Until the last batch the build is pending (`IsBuildPending`): `HasDungeon()` is
+false, the tile map is in hand, and `SetTileInstanceHidden` on an instance whose batch is not made yet changes the
+instance it will be made with. `ClearDungeon`, the actor's destruction or another `BeginBuild` drops a pending build with
+the components it made. The interior post-process and the interactables come with the last batch. Both paths make the
+same components with the same instances: `ComputeTileDigest` (per component by its mesh and material, every instance's
+world transform) is the same (`Dungeon.TileActor.SteppedBuild`). VoxelWorldPOI builds its tile actors this way, a step a
+tick (`POI_SYSTEM.md` §8, "The tile actor").
 
 `ADungeonActor::BuildDungeon` is the one generate-and-map entry point: the actor and every consumer that must agree with
 its layout (VoxelWorldPOI's interactables) call it with the same inputs, so no second caller drifts.
@@ -457,6 +484,26 @@ cell's bottom plane (G24; `Dungeon.Stamp.VoxelLining`, `Dungeon.Stamp.CarvedFloo
 The voxel lattice is the world's, corner-sampled: `FDungeonVoxelLattice` enumerates the samples inside a cell box, so the
 meshed surface lies within half a voxel of each cell plane (`Dungeon.VoxelLattice.*`, `Dungeon.VoxelStampPlan.*`).
 
+**The planned stamp** (G280). The passes (carve, lining and seal, steps) live once (`DungeonStampPasses` in
+`DungeonVoxelStamper.cpp`) and hand each write to a sink. `StampDungeonInFrame`'s sink writes into the edit manager as
+the passes go, in one operation. `PlanStampInFrame(Result, Layout, WorldOffset, StampMode, Config, Frame, OutPlan)` keeps
+them instead: each voxel once with its last write's value (every write is a Set, so the last is the voxel the one-frame
+stamp leaves), grouped by the chunk the edit manager resolves it to (`FDungeonPlannedStamp`: the chunks in coordinate
+order, the writes counted as the one-frame stamp counts them and the distinct voxels). It touches no voxel world, only
+the world's layout read beforehand on the game thread (`GetWorldLayout`: origin, voxel and chunk size) and the
+configuration, so it runs on a worker. `ApplyPlannedChunks(EditManager, Plan, FirstChunk, NumChunks)` writes whole chunks
+in one operation (System, outside the history, the replication class the caller sets), each chunk in one call to the
+edit manager (`UVoxelEditManager::ApplySetVoxelsInChunk`, G291: its voxels by their place in the chunk, a lattice index
+less the chunk's first, with no change record, since nothing undoes or cancels a stamp). With `voxel.Edit.ChunkSetWrite`
+2 (the default) the plan also makes each chunk's layer map on its worker (`FDungeonStampChunkWrites::Prepared`,
+`UVoxelEditManager::PrepareChunkSetVoxels`, G317), and the write moves it into the chunk's empty layer
+(`ApplyPreparedSetVoxelsInChunk`: the same edits in the same order; a chunk a player dug first is written as its voxels,
+so a written chunk's map is spent and the plan is taken non-const), and `MarkPlannedChunksDirty`
+marks the cells' chunks as the one-frame stamp does after its operation. Applying every chunk, in any order, leaves the
+one-frame stamp's edit layer (`Dungeon.Stamp.Planned`: both modes, a plane and a planet frame, the plan made on a worker
+and applied last chunk first; half the chunks applied leave exactly those chunks' voxels). VoxelWorldPOI plans on a
+worker and writes a few chunks a tick (`POI_SYSTEM.md`, "Over several ticks").
+
 `UDungeonVoxelConfig` holds the material IDs (`WallMaterialID`, `FloorMaterialID`, `CeilingMaterialID`,
 `StaircaseMaterialID`, `DoorFrameMaterialID`, all 2 by default), `RoomTypeMaterialOverrides`, `VoxelsPerCellOverride`
 (0 = `CellWorldSize / VoxelSize`), `WallThickness` (1-8), `CarveMarginVoxels` (0-3) and `DungeonBiomeID`.
@@ -485,6 +532,21 @@ re-solidified each other in one pass; a side tunnel also gets a floor and ceilin
 material and no stone apron rings the mouth. For a tile-dressed dungeon `bStopAtEntranceCellTop` stops a vertical carve
 at the entrance room's lid and a side tunnel at the room face (the mapper opens them), and `SideTunnelFloorLift` raises
 the tunnel floor to the room's walkable floor. History: `Archive/ENTRANCE_PLACEMENT_PLAN.md`.
+
+**Planned, then written by chunk** (G302). `StitchEntranceInFrame` is two calls in a row: `PlanEntranceInFrame` (the
+same arguments and an `FDungeonEntranceStitchPlan`) works the writes out, the passage plan and both passes or the cave
+opening, reading the generated surface only and writing nothing, so a plan made a tick before it is written writes what
+the stitch would have; `ApplyEntrancePlan(ChunkManager, Plan)` writes them in one operation (System, outside the history)
+and marks the segments' chunks dirty. Each chunk goes to the edit manager in one call
+(`UVoxelEditManager::ApplySetVoxelsInChunk`, no change record where nothing reads it, as the planned stamp's chunks,
+G291), the chunks in the order the writes first reach them and each chunk's writes in their order: a voxel lies in one
+chunk, so every voxel's last write is the same as one at a time, and a chunk's layer is made at its first write either
+way, so the edit layers, their maps' order and the edits file come out byte for byte the same (`Dungeon.Stitch.ChunkWrite`:
+a shaft, a cave opening and a sloped tunnel on a plane and a planet, over a stamp, a player's dig before it kept and a
+fill after it winning). `Dungeon.Stitch.ChunkWrite 0` writes the voxels through `ApplyEdit` one at a time in the passes'
+order, as before. On `VoxelDemo` a shaft's 4,700 to 5,250 voxels take 0.3 to 0.6 ms to write against 2.5 to 5.3 ms
+(median 3.0) for the whole stitch one voxel at a time; working them out (the surface's samples, the passes) is 1.2 to
+2.2 ms of it, which VoxelWorldPOI does in a step of its own (`POI_SYSTEM.md`, "Over several ticks").
 
 ### Dungeons in a frame
 
@@ -554,7 +616,9 @@ to call them is the caller's choice:
   per world (`StampDungeonInFrame`, `StitchEntranceInFrame`), and for tile-dressed types spawns a tile actor over the
   carve that rebuilds from the seed on every stream-in.
 
-There is no async wrapper and no pre-placed dungeon record in the plugin. The February design's preview actor, pre-placed
+Generation and `PlanStampInFrame` are callable from any thread (VoxelWorldPOI generates and plans a POI's stamp on a worker,
+G280); writing a plan goes through the edit manager on the game thread. There is no async wrapper and no pre-placed
+dungeon record in the plugin. The February design's preview actor, pre-placed
 record, output interface and async subsystem were never built (`ADungeonPreviewActor`, `FPreplacedDungeon`, `IDungeonOutputHandler`);
 the actor, the tile mapper and the stamper took their places.
 
@@ -576,13 +640,27 @@ KB; a dungeon is well under 1 MB.
 ### Tile output
 
 One HISM per (mesh, material) batch across the whole map, never a component or actor per tile; the demo's tiled dungeon
-is about 1,200 tiles in a few dozen batches. Interactables are counted in the tens (doors, capped torches).
+is about 1,200 tiles in a few dozen batches. Measured on `VoxelDemo` in the editor (G280, 2026-12-07): a tiled dungeon of
+1,219 to 1,677 instances in 18 batches built in one call in 17 to 29 ms, of which the generation and the mapping 2 to 4.5
+ms and the batches' `AddInstances` 0.3 to 3.3 ms each; built over several calls within a 4 ms budget, the longest call
+4.9 to 7.4 ms (its first step, 2.7 to 6.2 ms, or the largest batch), 9 to 12 calls (`POI_SYSTEM.md` §8 has the A/B). The first build in an editor session also loads the tile set's modules and meshes
+synchronously in the mapping and the batches' resolve (about 65 ms; G359). Interactables are counted in the tens (doors, capped torches).
 
 ### Voxel stamping
 
 At `CellWorldSize` 400 and `VoxelSize` 100 a cell is 4×4×4 = 64 voxels, so 2,000 open cells write about 128,000 edits
 plus the jacket, across 20-50 chunks. The stamp runs on the calling thread as one edit operation (`FDungeonStampResult`
 reports `VoxelsModified`, `ChunksAffected` and `StampTimeMs`); VoxelWorlds remeshes the touched chunks on its workers.
+On `VoxelDemo` (a tiled 20 x 20 x 3 dungeon, 400 uu cells, 75 uu voxels, a seal of 3 voxels and a margin of 1.5) a stamp
+is 210,000 to 290,000 writes and 75 to 130 ms on the game thread in the editor, the writes through the edit manager most
+of it (the carve 27 to 39 ms, the seal's planning and writes 38 to 73 ms). Planned (`PlanStampInFrame`), the same stamp is
+about 110 ms on a worker and 162,000 distinct voxels in 12 chunks, written over 4 ticks in 25 ms, the densest chunk
+10 to 11.5 ms (G280). Each chunk in one call to the edit manager (G291), the densest chunk (about 69,000 voxels) is 2.4 to 5.6 ms (median 2.7) against 11.7 to 15.5 voxel by voxel, and the stamp is written in 2 ticks; the longest tick, 4.9 to 7.3 ms, was the budget's last chunk and the entrance stitch in the last tick. The POI layer
+now stops a tick before a chunk predicted to pass the budget and writes the stitch planned ahead, chunk by chunk, with
+the last chunk (G302): the longest tick 3.4 to 6.2 ms (median 4.7) against 4.3 to 9.7 (median 5.7), in 3 to 7 ticks.
+With each chunk's map made on the planning worker and moved by the write (G317), the densest chunk is 0.00 to 0.04 ms
+against 2.4 to 3.6, the longest tick 1.6 to 3.7 ms (the stitch's plan its longest step), none over the budget, in 1 or 2
+ticks, done 2 to 64 ms after the plan arrives against 53 to 184; the plan takes 7 to 9 ms more on its worker.
 
 ---
 

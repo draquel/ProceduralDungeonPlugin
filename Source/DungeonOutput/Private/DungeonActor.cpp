@@ -8,12 +8,15 @@
 #include "DungeonTileMapper.h"
 #include "DungeonTileModule.h"
 #include "DungeonTorchActor.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Engine/World.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/BoxComponent.h"
 #include "Components/PostProcessComponent.h"
 #include "Materials/MaterialInterface.h"
 #include "Engine/StaticMesh.h"
+#include "Algo/StableSort.h"
+#include "Misc/Crc.h"
 
 #if WITH_EDITOR
 #include "DrawDebugHelpers.h"
@@ -205,35 +208,46 @@ FDungeonCoverageReport ADungeonActor::GetCoverageReport() const
 
 void ADungeonActor::GenerateDungeon()
 {
+	// One call: the stepped build's two halves back to back, so both paths make the same components (G280).
+	if (BeginBuild())
+	{
+		FinishBuild();
+	}
+}
+
+bool ADungeonActor::BeginBuild()
+{
 	if (!DungeonConfig)
 	{
 		UE_LOG(LogDungeonOutput, Error, TEXT("ADungeonActor::GenerateDungeon — DungeonConfig is null"));
-		return;
+		return false;
 	}
 
 	if (!TileSet)
 	{
 		UE_LOG(LogDungeonOutput, Error, TEXT("ADungeonActor::GenerateDungeon — TileSet is null"));
-		return;
+		return false;
 	}
 
 	if (!TileSet->IsValid())
 	{
 		UE_LOG(LogDungeonOutput, Error, TEXT("ADungeonActor::GenerateDungeon — TileSet has no valid meshes"));
-		return;
+		return false;
 	}
 
-	// Clear previous generation
-	if (bHasDungeon)
+	// Clear the previous generation, or a build still pending.
+	if (bHasDungeon || bBuildPending || TileComponents.Num() > 0)
 	{
 		ClearDungeon();
 	}
 
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_BeginBuild);
+	const double BeginStart = FPlatformTime::Seconds();
 	// Generate dungeon data + map to tiles through the ONE shared build (see BuildDungeon).
 	if (!BuildDungeon(DungeonConfig, TileSet, Seed, bUseEntranceOverride, EntranceOverride, bOpenEntranceOpening,
 		GetMapOrigin(), CachedResult, CachedTileMap))
 	{
-		return;
+		return false;
 	}
 	const FDungeonTileMapResult& TileMap = CachedTileMap;
 
@@ -244,13 +258,6 @@ void ADungeonActor::GenerateDungeon()
 	// instanced component. A single-mesh piece emits one instance; a module piece expands to one
 	// instance per element at (ModuleElement.RelativeTransform * TileAnchor). See
 	// Documentation/Archive/TILE_MODULE_SYSTEM_PLAN.md.
-	struct FRenderBatch
-	{
-		UStaticMesh* Mesh = nullptr;
-		UMaterialInterface* Material = nullptr; // null = mesh defaults
-		TArray<FTransform> Instances;
-	};
-
 	auto BatchKey = [](const UStaticMesh* Mesh, const UMaterialInterface* Material) -> FName
 	{
 		const FString MeshPath = Mesh ? Mesh->GetPathName() : FString();
@@ -258,8 +265,48 @@ void ADungeonActor::GenerateDungeon()
 		return FName(*(MeshPath + TEXT("|") + MatPath));
 	};
 
-	TMap<FName, FRenderBatch> Batches;
+	// A pawn walks on these: their batches are made first, so a stepped build has its floors before its walls.
+	auto IsWalkableType = [](int32 TypeIdx)
+	{
+		switch (static_cast<EDungeonTileType>(TypeIdx))
+		{
+		case EDungeonTileType::RoomFloor:
+		case EDungeonTileType::HallwayFloor:
+		case EDungeonTileType::StaircaseMesh:
+		case EDungeonTileType::HallwayFloorStraight:
+		case EDungeonTileType::HallwayFloorCorner:
+		case EDungeonTileType::HallwayFloorTJunction:
+		case EDungeonTileType::HallwayFloorCrossroad:
+		case EDungeonTileType::HallwayFloorEndCap:
+			return true;
+		default:
+			return false;
+		}
+	};
+
+	// The batches in the order their key first appears (the tile types' order, then the instances'), as the one-call
+	// build made them.
+	TMap<FName, int32> BatchIndexByKey;
+	auto FindOrAddBatch = [&](UStaticMesh* Mesh, UMaterialInterface* Material) -> FBuildBatch&
+	{
+		const FName Key = BatchKey(Mesh, Material);
+		if (const int32* Found = BatchIndexByKey.Find(Key))
+		{
+			return BuildBatches[*Found];
+		}
+		BatchIndexByKey.Add(Key, BuildBatches.Num());
+		FBuildBatch& Batch = BuildBatches.AddDefaulted_GetRef();
+		Batch.Key = Key;
+		Batch.Mesh = Mesh;
+		Batch.Material = Material;
+		return Batch;
+	};
+
+	BuildBatches.Reset();
+	NextBuildBatch = 0;
+	LongestBatchMs = 0.0;
 	InstanceLookup.Empty();
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_Batches);
 	TMap<int32, UDungeonTileModule*> ModuleByPiece;
 	TMap<int32, UStaticMesh*> MeshByPiece;
 	TMap<FSoftObjectPath, UStaticMesh*> ElementMeshes;
@@ -270,6 +317,7 @@ void ADungeonActor::GenerateDungeon()
 		const TArray<FTransform>& Transforms = TileMap.Transforms[TypeIdx];
 		const TArray<int32>& Ids = TileMap.PieceIds[TypeIdx];
 		const FString TypeName = TypeEnum ? TypeEnum->GetNameStringByValue(TypeIdx) : FString::FromInt(TypeIdx);
+		const bool bWalkable = IsWalkableType(TypeIdx);
 		for (int32 i = 0; i < Transforms.Num(); ++i)
 		{
 			const int32 PieceId = Ids.IsValidIndex(i) ? Ids[i] : INDEX_NONE;
@@ -325,13 +373,11 @@ void ADungeonActor::GenerateDungeon()
 					}
 					UMaterialInterface* ElementMat = Element.MaterialOverride.IsNull()
 						? nullptr : Element.MaterialOverride.LoadSynchronous();
-					const FName ElementKey = BatchKey(ElementMesh, ElementMat);
-					FRenderBatch& Batch = Batches.FindOrAdd(ElementKey);
-					Batch.Mesh = ElementMesh;
-					Batch.Material = ElementMat;
+					FBuildBatch& Batch = FindOrAddBatch(ElementMesh, ElementMat);
+					Batch.bWalkable |= bWalkable;
 					// child-local * parent-world = world; the anchor carries the uniform cell scale.
 					Batch.Instances.Add(Element.RelativeTransform * Transforms[i]);
-					InstanceLookup.FindOrAdd(InstanceLookupKey(TypeIdx, i)).Add({ ElementKey, Batch.Instances.Num() - 1, Batch.Instances.Last() });
+					InstanceLookup.FindOrAdd(InstanceLookupKey(TypeIdx, i)).Add({ Batch.Key, Batch.Instances.Num() - 1, Batch.Instances.Last() });
 				}
 			}
 			else
@@ -354,53 +400,113 @@ void ADungeonActor::GenerateDungeon()
 				{
 					continue;
 				}
-				const FName MeshKey = BatchKey(LoadedMesh, nullptr);
-				FRenderBatch& Batch = Batches.FindOrAdd(MeshKey);
-				Batch.Mesh = LoadedMesh;
+				FBuildBatch& Batch = FindOrAddBatch(LoadedMesh, nullptr);
+				Batch.bWalkable |= bWalkable;
 				Batch.Instances.Add(Transforms[i]);
-				InstanceLookup.FindOrAdd(InstanceLookupKey(TypeIdx, i)).Add({ MeshKey, Batch.Instances.Num() - 1, Transforms[i] });
+				InstanceLookup.FindOrAdd(InstanceLookupKey(TypeIdx, i)).Add({ Batch.Key, Batch.Instances.Num() - 1, Transforms[i] });
 			}
 		}
 	}
 
-	// --- Create one HISM per batch ---
+	// A batch with no mesh or no instance makes no component (as before); the rest keep their order, walkable ones first.
+	BuildBatches.RemoveAll([](const FBuildBatch& Batch) { return !Batch.Mesh || Batch.Instances.Num() == 0; });
+	Algo::StableSort(BuildBatches, [](const FBuildBatch& A, const FBuildBatch& B) { return A.bWalkable && !B.bWalkable; });
+
+	// Held until the build ends: a pending batch's mesh is referenced by nothing else, and a garbage collection between
+	// two calls would take it.
+	BuildBatchAssets.Reset(BuildBatches.Num() * 2);
+	for (const FBuildBatch& Batch : BuildBatches)
+	{
+		BuildBatchAssets.Add(Batch.Mesh);
+		if (Batch.Material)
+		{
+			BuildBatchAssets.Add(Batch.Material);
+		}
+	}
+
+	bBuildPending = true;
+	BuildBeginMs = (FPlatformTime::Seconds() - BeginStart) * 1000.0;
+	return true;
+}
+
+bool ADungeonActor::BuildNextBatches(double DeadlineSeconds)
+{
+	if (!bBuildPending)
+	{
+		return false;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_BuildNextBatches);
+	do
+	{
+		if (BuildBatches.IsValidIndex(NextBuildBatch))
+		{
+			const double BatchStart = FPlatformTime::Seconds();
+			MakeBatchComponent(BuildBatches[NextBuildBatch]);
+			LongestBatchMs = FMath::Max(LongestBatchMs, (FPlatformTime::Seconds() - BatchStart) * 1000.0);
+			++NextBuildBatch;
+		}
+	}
+	while (BuildBatches.IsValidIndex(NextBuildBatch) && FPlatformTime::Seconds() < DeadlineSeconds);
+
+	if (BuildBatches.IsValidIndex(NextBuildBatch))
+	{
+		return true;
+	}
+	EndBuild();
+	return false;
+}
+
+void ADungeonActor::FinishBuild()
+{
+	if (bBuildPending)
+	{
+		BuildNextBatches(TNumericLimits<double>::Max());
+	}
+}
+
+void ADungeonActor::MakeBatchComponent(FBuildBatch& Batch)
+{
+	// --- One HISM per batch ---
 	// Mobility must MATCH THE ROOT's: UE refuses to attach a Static component to a non-Static parent
 	// and aborts the attach ("AttachTo: 'Root' is not static, cannot attach 'X'..."). An editor-
 	// placed ADungeonActor has a Static root, but a POI-streamed one is spawned during play with a
 	// Movable root — hard-coding Static silently orphaned every tile component.
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_Batch);
 	USceneComponent* Root = GetRootComponent();
 	const EComponentMobility::Type TileMobility =
 		Root ? Root->Mobility.GetValue() : EComponentMobility::Movable;
 
-	for (TPair<FName, FRenderBatch>& Pair : Batches)
+	UHierarchicalInstancedStaticMeshComponent* HISMC = NewObject<UHierarchicalInstancedStaticMeshComponent>(
+		this, NAME_None, RF_Transient);
+	HISMC->SetStaticMesh(Batch.Mesh);
+	if (Batch.Material)
 	{
-		FRenderBatch& Batch = Pair.Value;
-		if (!Batch.Mesh || Batch.Instances.Num() == 0)
-		{
-			continue;
-		}
-
-		UHierarchicalInstancedStaticMeshComponent* HISMC = NewObject<UHierarchicalInstancedStaticMeshComponent>(
-			this, NAME_None, RF_Transient);
-		HISMC->SetStaticMesh(Batch.Mesh);
-		if (Batch.Material)
-		{
-			HISMC->SetMaterial(0, Batch.Material);
-		}
-		HISMC->SetMobility(TileMobility);
-		HISMC->SetCastShadow(true);
-		HISMC->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-		HISMC->SetCollisionResponseToAllChannels(ECR_Block);
-		HISMC->AttachToComponent(Root, FAttachmentTransformRules::KeepRelativeTransform);
+		HISMC->SetMaterial(0, Batch.Material);
+	}
+	HISMC->SetMobility(TileMobility);
+	HISMC->SetCastShadow(true);
+	HISMC->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	HISMC->SetCollisionResponseToAllChannels(ECR_Block);
+	HISMC->AttachToComponent(Root, FAttachmentTransformRules::KeepRelativeTransform);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_Register);
 		HISMC->RegisterComponent();
-		// World-space instances from the actor's location, or relative to the actor in its own frame.
+	}
+	// World-space instances from the actor's location, or relative to the actor in its own frame.
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_AddInstances);
 		HISMC->AddInstances(Batch.Instances, false, /*bWorldSpace=*/!bMapInActorFrame);
-
-		TileComponents.Add(Pair.Key, HISMC);
-
-		UE_LOG(LogDungeonOutput, Verbose, TEXT("  batch %s: %d instances"), *Batch.Mesh->GetName(), Batch.Instances.Num());
 	}
 
+	TileComponents.Add(Batch.Key, HISMC);
+
+	UE_LOG(LogDungeonOutput, Verbose, TEXT("  batch %s: %d instances"), *Batch.Mesh->GetName(), Batch.Instances.Num());
+}
+
+void ADungeonActor::EndBuild()
+{
+	bBuildPending = false;
+	BuildBatchAssets.Reset(); // the components hold their meshes and materials now
 	bHasDungeon = true;
 	ApplyInteriorPostProcess(true);
 
@@ -409,7 +515,7 @@ void ADungeonActor::GenerateDungeon()
 #endif
 
 	UE_LOG(LogDungeonOutput, Log, TEXT("Dungeon visualization complete: %d total instances, %d HISMC components"),
-		TileMap.GetTotalInstanceCount(), TileComponents.Num());
+		CachedTileMap.GetTotalInstanceCount(), TileComponents.Num());
 
 	// The gameplay half (game worlds, authority; a no-op elsewhere, and before BeginPlay the
 	// actor picks it up there).
@@ -417,6 +523,47 @@ void ADungeonActor::GenerateDungeon()
 	{
 		SpawnInteractables();
 	}
+}
+
+uint32 ADungeonActor::ComputeTileDigest() const
+{
+	// Components by their batch key (mesh and material), each one's instances in the order they were added.
+	TArray<FName> Keys;
+	TileComponents.GetKeys(Keys);
+	Keys.Sort([](const FName& A, const FName& B) { return A.LexicalLess(B); });
+	uint32 Crc = 0;
+	for (const FName& Key : Keys)
+	{
+		const UHierarchicalInstancedStaticMeshComponent* HISMC = TileComponents.FindRef(Key);
+		if (!HISMC)
+		{
+			continue;
+		}
+		const FString KeyText = Key.ToString();
+		Crc = FCrc::StrCrc32(*KeyText, Crc);
+		const int32 Count = HISMC->GetInstanceCount();
+		Crc = FCrc::MemCrc32(&Count, sizeof(Count), Crc);
+		for (int32 i = 0; i < Count; ++i)
+		{
+			FTransform Xf;
+			if (!HISMC->GetInstanceTransform(i, Xf, /*bWorldSpace=*/true))
+			{
+				continue;
+			}
+			const FVector L = Xf.GetLocation();
+			const FQuat Q = Xf.GetRotation().GetNormalized();
+			// q and -q are one rotation: the sign of the first non-zero component fixed.
+			const double Sign = (Q.W < 0.0 || (Q.W == 0.0 && Q.X < 0.0)) ? -1.0 : 1.0;
+			const FVector S = Xf.GetScale3D();
+			const int64 Values[10] = {
+				FMath::RoundToInt64(L.X * 100.0), FMath::RoundToInt64(L.Y * 100.0), FMath::RoundToInt64(L.Z * 100.0),
+				FMath::RoundToInt64(Sign * Q.X * 10000.0), FMath::RoundToInt64(Sign * Q.Y * 10000.0),
+				FMath::RoundToInt64(Sign * Q.Z * 10000.0), FMath::RoundToInt64(Sign * Q.W * 10000.0),
+				FMath::RoundToInt64(S.X * 10000.0), FMath::RoundToInt64(S.Y * 10000.0), FMath::RoundToInt64(S.Z * 10000.0) };
+			Crc = FCrc::MemCrc32(Values, sizeof(Values), Crc);
+		}
+	}
+	return Crc;
 }
 
 bool ADungeonActor::BuildDungeon(UDungeonConfiguration* Config, const UDungeonTileSet* TileSet, int64 InSeed,
@@ -430,6 +577,7 @@ bool ADungeonActor::BuildDungeon(UDungeonConfiguration* Config, const UDungeonTi
 		return false;
 	}
 
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_BuildDungeon);
 	UDungeonGenerator* Generator = NewObject<UDungeonGenerator>();
 	OutResult = bUseEntranceOverride
 		? Generator->GenerateWithEntrance(Config, InSeed, EntranceOverride)
@@ -439,6 +587,7 @@ bool ADungeonActor::BuildDungeon(UDungeonConfiguration* Config, const UDungeonTi
 		OutResult.Rooms.Num(), OutResult.Hallways.Num(),
 		OutResult.Staircases.Num(), OutResult.GenerationTimeMs);
 
+	TRACE_CPUPROFILER_EVENT_SCOPE(DungeonActor_MapToTiles);
 	OutTileMap = FDungeonTileMapper::MapToTiles(OutResult, *TileSet, WorldOffset, bOpenEntranceOpening);
 	return true;
 }
@@ -453,16 +602,26 @@ bool ADungeonActor::SetTileInstanceHidden(EDungeonTileType Type, int32 InstanceI
 	bool bAny = false;
 	for (const FTileInstanceRef& Ref : *Refs)
 	{
-		const TObjectPtr<UHierarchicalInstancedStaticMeshComponent>* HISMC = TileComponents.Find(Ref.BatchKey);
-		if (!HISMC || !*HISMC)
-		{
-			continue;
-		}
 		// Zero scale keeps indices stable (RemoveInstance would shift every later instance).
 		FTransform Xf = Ref.Original;
 		if (bHide)
 		{
 			Xf.SetScale3D(FVector(KINDA_SMALL_NUMBER));
+		}
+		const TObjectPtr<UHierarchicalInstancedStaticMeshComponent>* HISMC = TileComponents.Find(Ref.BatchKey);
+		if (!HISMC || !*HISMC)
+		{
+			// A batch a pending build has not made yet: its instance is made as it is now (G280).
+			for (int32 b = NextBuildBatch; bBuildPending && b < BuildBatches.Num(); ++b)
+			{
+				if (BuildBatches[b].Key == Ref.BatchKey && BuildBatches[b].Instances.IsValidIndex(Ref.BatchIndex))
+				{
+					BuildBatches[b].Instances[Ref.BatchIndex] = Xf;
+					bAny = true;
+					break;
+				}
+			}
+			continue;
 		}
 		// The record is the transform the instance was added with: world space, or the actor's frame (bMapInActorFrame).
 		bAny |= (*HISMC)->UpdateInstanceTransform(Ref.BatchIndex, Xf, /*bWorldSpace=*/!bMapInActorFrame, /*bMarkRenderStateDirty=*/true, /*bTeleport=*/true);
@@ -483,6 +642,11 @@ void ADungeonActor::ClearDungeon()
 	}
 	TileComponents.Empty();
 	InstanceLookup.Empty();
+	// A pending build is dropped with what it held (G280).
+	BuildBatches.Reset();
+	BuildBatchAssets.Reset();
+	NextBuildBatch = 0;
+	bBuildPending = false;
 	bHasDungeon = false;
 	ApplyInteriorPostProcess(false);
 

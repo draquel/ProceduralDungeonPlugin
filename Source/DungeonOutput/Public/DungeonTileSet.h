@@ -372,6 +372,20 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Dungeon|TileSet")
 	bool IsValid() const;
 
+	/**
+	 * What a tile actor's build with this tile set loads (FDungeonTileMapper::MapToTiles, then ADungeonActor::BeginBuild's
+	 * batches), for a caller that loads it ahead in the background (G359): every placeable piece (a weight above 0) of
+	 * every slot, variant and room-type override, as its module or its mesh, and for each module in memory its elements'
+	 * meshes and material overrides. A module with no element mesh, and the staircase's slot (never a module), name the
+	 * piece's mesh, as the mapper falls back to it. A module not in memory yet names only itself: load what this names,
+	 * then ask again (a second round names the modules' elements). The door leaf and wall light meshes are not a tile's
+	 * (the interactables load them). A module that fails to load leaves its slot's mesh, which the mapper then fits, to the
+	 * build.
+	 * @param OutAssets Appended with the names, each once; not cleared
+	 * @return True when the list is whole; false while a module named in it is not in memory (its elements unnamed)
+	 */
+	bool GetBuildAssets(TArray<FSoftObjectPath>& OutAssets) const;
+
 private:
 	/** Populate Slots with the base tile types pointing at the engine cube (fresh tilesets only). */
 	void PopulateDefaultSlots();
